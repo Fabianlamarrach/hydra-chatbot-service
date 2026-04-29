@@ -26,4 +26,33 @@ async function getClient() {
   return pool.connect();
 }
 
-module.exports = { query, getClient, pool };
+/**
+ * Run `callback(dbClient)` inside a transaction with RLS set to `clientId`.
+ *
+ * Uses SET LOCAL (is_local=true) so the setting is scoped to this transaction
+ * only — safe with PgBouncer in session mode.
+ *
+ * @param {string} clientId  UUID of the authenticated client
+ * @param {Function} callback  async (dbClient) => result
+ */
+async function withClientTransaction(clientId, callback) {
+  const dbClient = await pool.connect();
+  try {
+    await dbClient.query('BEGIN');
+    // SET LOCAL equivalent — scoped to this transaction
+    await dbClient.query(
+      "SELECT set_config('app.client_id', $1, true)",
+      [clientId]
+    );
+    const result = await callback(dbClient);
+    await dbClient.query('COMMIT');
+    return result;
+  } catch (err) {
+    await dbClient.query('ROLLBACK');
+    throw err;
+  } finally {
+    dbClient.release();
+  }
+}
+
+module.exports = { query, getClient, pool, withClientTransaction };
