@@ -7,6 +7,7 @@ const { logger } = require('./services/logger');
 const chatRoutes = require('./routes/chat');
 const webhookRoutes = require('./routes/webhook');
 const healthRoutes = require('./routes/health');
+const adminRoutes = require('./routes/admin');
 
 const path = require('path');
 
@@ -19,10 +20,10 @@ app.use(cors({
   origin: process.env.ALLOWED_ORIGINS
     ? process.env.ALLOWED_ORIGINS.split(',')
     : '*',
-  methods: ['GET', 'POST'],
+  methods: ['GET', 'POST', 'PATCH', 'DELETE'],
 }));
 
-// Rate limiting — 60 requests per minute per IP
+// Rate limiting — 60 requests per minute per IP (widget/public routes)
 const limiter = rateLimit({
   windowMs: 60 * 1000,
   max: 60,
@@ -30,6 +31,15 @@ const limiter = rateLimit({
   legacyHeaders: false,
 });
 app.use('/api/', limiter);
+
+// Stricter rate limit for admin routes
+const adminLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.use('/admin/', adminLimiter);
 
 // Body parsing
 app.use(express.json({ limit: '1mb' }));
@@ -43,6 +53,7 @@ app.use('/widget', express.static(path.join(__dirname, '..', 'widget')));
 app.use('/api/chat', chatRoutes);
 app.use('/api/webhooks', webhookRoutes);
 app.use('/health', healthRoutes);
+app.use('/admin', adminRoutes);
 
 // 404
 app.use((req, res) => {

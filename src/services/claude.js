@@ -32,8 +32,15 @@ const LEAD_CAPTURE_TOOL = {
   },
 };
 
-async function getConversationHistory(conversationId) {
-  const result = await query(
+// db helper — use provided dbClient (RLS-scoped) or fall back to pool query
+function dbQuery(dbClient, text, params) {
+  if (dbClient) return dbClient.query(text, params);
+  return query(text, params);
+}
+
+async function getConversationHistory(conversationId, dbClient) {
+  const result = await dbQuery(
+    dbClient,
     `SELECT role, content FROM messages
      WHERE conversation_id = $1
      ORDER BY created_at ASC
@@ -43,18 +50,19 @@ async function getConversationHistory(conversationId) {
   return result.rows.map((row) => ({ role: row.role, content: row.content }));
 }
 
-async function saveMessage(conversationId, role, content) {
-  await query(
+async function saveMessage(conversationId, role, content, dbClient) {
+  await dbQuery(
+    dbClient,
     'INSERT INTO messages (conversation_id, role, content) VALUES ($1, $2, $3)',
     [conversationId, role, content]
   );
 }
 
-async function handleLeadCapture(toolInput, conversationId, clientId) {
+async function handleLeadCapture(toolInput, conversationId, clientId, dbClient) {
   const { name, email, inquiry } = toolInput;
 
-  // Persist lead to DB
-  const result = await query(
+  const result = await dbQuery(
+    dbClient,
     `INSERT INTO leads (client_id, conversation_id, name, email, inquiry)
      VALUES ($1, $2, $3, $4, $5)
      ON CONFLICT DO NOTHING
@@ -78,17 +86,20 @@ async function handleLeadCapture(toolInput, conversationId, clientId) {
   };
 }
 
-async function chat({ conversationId, clientId, systemPrompt, userMessage }) {
-  // Load history
-  const history = await getConversationHistory(conversationId);
-
-  // Add new user message to history
+/**
+ * @param {object} opts
+ * @param {string} opts.conversationId
+ * @param {string} opts.clientId
+ * @param {string} opts.systemPrompt
+ * @param {string} opts.userMessage
+ * @param {object} [opts.dbClient]  — RLS-scoped DB client from withClientTransaction
+ */
+async function chat({ conversationId, clientId, systemPrompt, userMessage, dbClient }) {
+  const history = await getConversationHistory(conversationId, dbClient);
   const messages = [...history, { role: 'user', content: userMessage }];
 
-  // Save user message
-  await saveMessage(conversationId, 'user', userMessage);
+  await saveMessage(conversationId, 'user', userMessage, dbClient);
 
-  // First API call
   let response = await client.messages.create({
     model: MODEL,
     max_tokens: 1024,
@@ -99,7 +110,6 @@ async function chat({ conversationId, clientId, systemPrompt, userMessage }) {
 
   logger.debug('Claude response', { stop_reason: response.stop_reason });
 
-  // Handle tool use loop (single iteration for lead capture)
   if (response.stop_reason === 'tool_use') {
     const toolUseBlock = response.content.find((b) => b.type === 'tool_use');
 
@@ -107,10 +117,10 @@ async function chat({ conversationId, clientId, systemPrompt, userMessage }) {
       const toolResult = await handleLeadCapture(
         toolUseBlock.input,
         conversationId,
-        clientId
+        clientId,
+        dbClient
       );
 
-      // Continue conversation with tool result
       const messagesWithToolResult = [
         ...messages,
         { role: 'assistant', content: response.content },
@@ -136,14 +146,12 @@ async function chat({ conversationId, clientId, systemPrompt, userMessage }) {
     }
   }
 
-  // Extract text content
   const assistantText = response.content
     .filter((b) => b.type === 'text')
     .map((b) => b.text)
     .join('');
 
-  // Save assistant reply
-  await saveMessage(conversationId, 'assistant', assistantText);
+  await saveMessage(conversationId, 'assistant', assistantText, dbClient);
 
   return assistantText;
 }

@@ -2,7 +2,7 @@ const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const { authenticateClient } = require('../middleware/auth');
 const { chat } = require('../services/claude');
-const { query } = require('../db');
+const { withClientTransaction } = require('../db');
 const { logger } = require('../services/logger');
 
 const router = express.Router();
@@ -26,22 +26,31 @@ router.post('/', async (req, res) => {
   const sessionId = incomingSessionId || uuidv4();
   const clientId = req.client.id;
 
-  try {
-    // Get or create conversation record
-    const convResult = await query(
-      `INSERT INTO conversations (client_id, session_id)
-       VALUES ($1, $2)
-       ON CONFLICT (client_id, session_id) DO UPDATE SET session_id = EXCLUDED.session_id
-       RETURNING id`,
-      [clientId, sessionId]
-    );
-    const conversationId = convResult.rows[0].id;
+  // Derive system prompt from bot_config (Phase 2) with fallback
+  const systemPrompt =
+    (req.client.bot_config && req.client.bot_config.system_prompt) ||
+    req.client.system_prompt ||
+    'You are a helpful assistant.';
 
-    const reply = await chat({
-      conversationId,
-      clientId,
-      systemPrompt: req.client.system_prompt,
-      userMessage: message.trim(),
+  try {
+    const reply = await withClientTransaction(clientId, async (dbClient) => {
+      // Get or create conversation record — RLS ensures we only see our own
+      const convResult = await dbClient.query(
+        `INSERT INTO conversations (client_id, session_id)
+         VALUES ($1, $2)
+         ON CONFLICT (client_id, session_id) DO UPDATE SET session_id = EXCLUDED.session_id
+         RETURNING id`,
+        [clientId, sessionId]
+      );
+      const conversationId = convResult.rows[0].id;
+
+      return chat({
+        conversationId,
+        clientId,
+        systemPrompt,
+        userMessage: message.trim(),
+        dbClient,
+      });
     });
 
     res.json({ sessionId, reply });
